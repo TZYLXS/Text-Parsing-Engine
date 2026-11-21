@@ -33,19 +33,26 @@
 | `server/ebook/html.js` | 同上目录 | HTML 清洗、块级元素 → `k/t` |
 | `server/ebook/epub.js` | 同上目录 | 服务端 EPUB 兜底解析 |
 | `server/ebook/mobi.js` | 同上目录 | 服务端 MOBI 兜底解析 |
-| `server/ebook/pdf.js` | 同上目录 | PDF 文本层解析 |
+| `server/ebook/pdf.js` | 同上目录 | PDF 文本层解析（含 Ghostscript 兜底） |
+| `server/ebook/pdfpages.js` | 同上目录 | PDF 分页图片生成 |
 | `server/ebook/text.js` | 同上目录 | TXT 解析 |
 | `server/ebook/local.js` | 同上目录 | 本地解析 + 客户端分片校验入库 |
 | `server/ebook/bus.js` | 同上目录 | 派发、兜底、看门狗 |
 | `server/ebook/scan.js` | 同上目录 | 目录扫描 |
 | `server/ebook/render.js` | 同上目录 | `ebook://` 目录/正文 |
-| `android/reference/FnReaderEbook.kt` | `app/src/main/java/io/legado/app/model/FnReaderEbook.kt` | 安卓 EPUB/MOBI 解析与分片 |
+| `server/markdown.js` | `legado-web/app/server/src/markdown.js` | Markdown 分章（`local.js` 依赖） |
+| `server/txtrule.js` | `legado-web/app/server/src/txtrule.js` | TXT 智能分章（`local.js` 依赖） |
+| `android/reference/FnReaderEbook.kt` | `app/src/main/java/io/legado/app/model/FnReaderEbook.kt` | 安卓 EPUB/MOBI 解析、分片、toc-only 与单章回传 |
 
-服务端模块依赖 Node 内置模块（`fs`、`path`、`crypto`、`zlib`）外加 `cheerio`：
+服务端模块依赖 Node 内置模块（`fs`、`path`、`crypto`、`zlib`、`child_process`）外加 `cheerio`：
 
 - `server/ebook/html.js`、`epub.js`、`mobi.js` 都 `require('cheerio')`，用于 HTML/XML 解码与文本抽取；
 - `cheerio` 是 legado-web 服务端已有依赖（`app/server` 的 `package.json` 里已装），**不要为此新增 npm 包**；
-- 其余模块（`store.js`、`scan.js`、`bus.js`、`render.js`、`local.js`、`pdf.js`、`text.js`）只用内置模块。
+- `local.js` 还 `require('../markdown')` 与 `require('../txtrule')`，这两个文件必须放在 `server/` 根，
+  不能只复制 `server/ebook/`，否则加载即报 `Cannot find module '../markdown'`；
+- `pdf.js` 只有检测到乱码且传入了 `file` 时才调系统 `gs`（`child_process.execFileSync`），没装 `gs` 会落到
+  `font-encoding` 错误，不会崩；
+- 其余模块（`store.js`、`scan.js`、`bus.js`、`render.js`、`pdfpages.js`、`text.js`）只用内置模块。
 
 安卓端依赖 `org.json`（Android 自带）和 Jsoup（legado 已有依赖）。
 
@@ -92,6 +99,10 @@ discovered → queued → partial → complete
 
 ```js
 ebookEnabled: true,
+// 3.0.0 起：proxy=优先派手机，local=只本机，off=完全关闭
+ebookMode: 'proxy',
+// 是否允许派给 TRE 类代理（OpenWRT 解析桥）；false 时 EPUB/MOBI 也走本机
+treProxy: true,
 ebookDir: '',
 ebookScanSec: 60,
 ebookScanDepth: 3,
@@ -194,6 +205,14 @@ ebookBus.startWatchdog(ebookCtx);
 10. 看门狗：`source=device` 且 `status` 为 `partial/parsing`，超过 `ebookOfflineGraceSec`
     没有新分片 → 撤销任务并本地接手。
 
+**3.0.0 补充的模式分支**（在进入上面的顺序之前先判）：
+
+- `config.ebookMode` 归一化：`off`/`close`/`disabled` → `off`；`local`/`server` → `local`；其余 → `proxy`；
+- `off`：`dispatch` 直接返回，不派发也不本机解析；
+- `local`：EPUB/MOBI 也走 `enqueueLocal(reason='local-mode')`；
+- `treProxy === false`：EPUB/MOBI 走 `enqueueLocal(reason='tre-proxy-off')`；
+- `status === 'toc-only'` 的书不再重复派发。
+
 ### 3.6 存储布局
 
 ```
@@ -205,12 +224,16 @@ ebookBus.startWatchdog(ebookCtx);
   books/<sha1>/parts/0000.done  已收到分片标记
 ```
 
-### 3.7 扫描的两个坑（务必保留）
+### 3.7 扫描的四个坑（务必保留）
 
 1. **20 秒保护**：文件 mtime 距现在 <20 秒时跳过，避免把正在拷贝的文件当完整书。
 2. **排除自建目录**：`scan.js` 的 `collect()` 接收 `skipPaths`，扫描时跳过
    `<dataDir>/ebook/files` 和 `<dataDir>/ebook/books`。否则当 `ebookDir` 指到内部目录时，
    会把解析产物复制件当新书，出现重复计数。
+3. **复制后放开读权限**：部分卷/ACL 复制过来是 `0000`，解析时读不了；`scan.js` 复制完统一
+   `chmodSync(dest, 0o644)`，失败不阻断扫描。
+4. **`ctx.afterScan` 钩子**：扫描结束会调用宿主传入的 `afterScan(result)` 做书架联动
+   （本地同名书切到 `ebook://`）。独立部署时可以不实现，`scan.js` 用 try/catch 包住，不会崩。
 
 ### 3.8 构建
 
@@ -246,6 +269,10 @@ node node_modules/esbuild/bin/esbuild src/server.js \
 
 客户端下载时带 `X-Api-Token: <token>`；`fileUrl` 可能是相对路径，要拼服务器 base。
 
+目录先行任务会额外带 `"tocOnly": true`（老实现也认 `"mode": "toc"`）：客户端只回传 part0、
+`total=1`，正文等 `ebook-chapter` 任务按需补。当前上游 `bus.js` 默认不下发这个字段，
+需要目录先行时由宿主在 payload 里补。
+
 ### 4.2 part 0：清单
 
 ```json
@@ -259,6 +286,13 @@ node node_modules/esbuild/bin/esbuild src/server.js \
   "stats": {"chapters":1,"chars":2400,"parts":1}
 }
 ```
+
+part0 的两条硬规则（3.0.0 起由 `local.js` 强制）：
+
+- **只能传一次**：已有登记/章节时重传返回 `toc-locked`，防止新旧目录串章；要重建立目录先调
+  `POST /api/ebook/reparse {sha1}`；
+- **目录先行**：`tocOnly:true && total===1` 时把书标为 `toc-only`、`stats.parts=0`；
+  之后收到正文分片会自动升级为 `partial`，不需要重发 part0。
 
 ### 4.3 part N：正文
 
@@ -294,6 +328,8 @@ node node_modules/esbuild/bin/esbuild src/server.js \
 | `GET /api/m/ebook/parts?sha1=` | 断点查询，重连时先查，已收分片跳过 |
 | `GET /api/m/remote/pending` | 领任务，`type=ebook-parse` |
 | `POST /api/m/remote/result` | 回结果，`data={chapters,parts,chars}` |
+| `POST /api/m/ebook/chapter?sha1=&index=` | 目录先行（`toc-only`）后按需补单章正文，回 `{title,paragraphs}` |
+| `GET /api/ebook/pages?sha1=` / `GET /api/ebook/page/<sha1>/<n>` | PDF 分页图信息 / 单页图片 |
 
 ---
 
@@ -309,6 +345,10 @@ object FnReaderEbook {
     const val SCHEMA = "fnreader.ebook.v1"
     fun parse(file: File, format: String, fallbackName: String): Parsed
     fun buildParts(parsed: Parsed, sha1: String, format: String, name: String): List<String>
+    // 目录先行：只发 part0（tocOnly:true、total=1）
+    fun buildTocOnlyPart(parsed: Parsed, sha1: String, format: String, name: String): String
+    // 单章按需回传：POST /api/m/ebook/chapter?sha1=&index=
+    fun buildChapter(parsed: Parsed, sha1: String, index: Int): String?
 }
 ```
 
@@ -403,10 +443,13 @@ finally 删除临时文件
 
 | 服务端 | 客户端 | 说明 |
 | --- | --- | --- |
-| 2.0.7+ | 2.0.6+ | 本引擎验证组合 |
+| 3.0.0+（`78231d1`） | 2.6.30.x | **当前对齐基线**：ebookMode/treProxy、toc-only、part0 锁、PDF gs 兜底、MD |
+| 2.6.18+ | 2.6.18.x | 上一验证组合；ebook 模块与 3.0.0 逐字节一致 |
+| 2.0.7+ | 2.0.6+ | 历史端到端验证组合（2026-11-15） |
 | 旧版 | 2.0.6+ | 服务端没有 `ebook-parse` 白名单时，客户端会领不到任务，必须同步升级 |
 
-两仓库共用版本号，迭代 +0.1；发版要同步客户端 `updateLog.md` 和 `docs/更新日志.md`。
+两仓库共用版本号；客户端当前规则是 `2.6.<序号>.<补丁>`，3.0.0 对应 `2.6.30.x`
+（`versionCode = 206<序号两位><补丁两位>`）。发版要同步客户端 `updateLog.md` 和 `docs/更新日志.md`。
 测试用可 adb 控制的 debug 包；发版包必须去掉 debug 能力。
 
 ---
@@ -477,7 +520,8 @@ curl -H "X-Api-Token: <token>" "http://<host>:<port>/api/content?url=ebook://<sh
 
 ## 9. 已知限制
 
-1. PDF 只支持带文本层的 PDF；扫描版 PDF 会失败。
+1. PDF 只支持带文本层的 PDF；扫描版 PDF 会失败。中文 CID 字体乱码时依赖系统 `gs`，
+   没装 Ghostscript 会返回 `font-encoding`，需先转 EPUB 或装 `gs`。
 2. KF8/AZW3 不支持，客户端返回 `kf8-unsupported`，服务端按约定不兜底。
 3. 正文图片不传二进制，`img` 只保留 alt，渲染成占位。
 4. `/api/ebook/list|scan|reparse` 与 `POST /api/config` 默认没有令牌校验，只适合内网/调试；

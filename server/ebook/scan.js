@@ -23,6 +23,7 @@ function formatOf(file) {
   if (ext === '.mobi' || ext === '.prc' || ext === '.azw' || ext === '.azw3') return 'mobi';
   if (ext === '.pdf') return 'pdf';
   if (ext === '.txt') return 'txt';
+  if (ext === '.md' || ext === '.markdown') return 'md';
   return '';
 }
 
@@ -143,6 +144,12 @@ async function scanOnce(ctx) {
       try {
         await fsp.mkdir(path.dirname(dest), { recursive: true });
         if (!fs.existsSync(dest)) await fsp.copyFile(file, dest);
+        // 有些卷/ACL 复制过来是 0000，解析时读不了，这里统一放开读权限
+        try {
+          fs.chmodSync(dest, 0o644);
+        } catch {
+          /* 权限操作失败不阻断扫描 */
+        }
       } catch (e) {
         result.errors++;
         ctx.log && ctx.log('[ebook] 复制失败 ' + file + ': ' + e.message);
@@ -177,6 +184,12 @@ async function scanOnce(ctx) {
     scanning = false;
   }
   ctx.log && ctx.log(`[ebook] 扫描完成 ${root} 发现=${result.found} 新增=${result.added}`);
+  // 扫描完让上层做书架联动（本地同名书切换到 ebook://）
+  try {
+    if (typeof ctx.afterScan === 'function') await ctx.afterScan(result);
+  } catch (e) {
+    ctx.log && ctx.log('[ebook] afterScan 失败:', e.message);
+  }
   return result;
 }
 

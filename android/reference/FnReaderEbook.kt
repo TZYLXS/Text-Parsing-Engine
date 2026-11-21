@@ -607,4 +607,59 @@ object FnReaderEbook {
         }
         return parts
     }
+    /**
+     * 目录先行（toc-only）：只发 part0，正文等飞牛按需来要。
+     *
+     * 服务端侧配套改动见 `fnreader-toc-only-server-spec-20261115.md`：
+     * part0 里多一个 `tocOnly:true`、`total=1`，服务端据此把书标成 `toc-only`，
+     * 不会因为「只收到一片」被 watchdog 判掉线再本地兜底覆盖。
+     */
+    fun buildTocOnlyPart(parsed: Parsed, sha1: String, format: String, name: String): String {
+        val toc = JSONArray()
+        parsed.chapters.forEachIndexed { index, ch ->
+            toc.put(JSONObject().apply {
+                put("id", "ch" + (index + 1).toString().padStart(4, '0'))
+                put("title", ch.title.ifEmpty { "第 ${index + 1} 章" })
+                put("level", ch.level.coerceIn(1, 6))
+                put("index", index)
+            })
+        }
+        return JSONObject().apply {
+            put("schema", SCHEMA)
+            put("sha1", sha1)
+            put("format", format)
+            put("name", name)
+            put("meta", parsed.meta)
+            put("toc", toc)
+            put("stats", JSONObject().apply {
+                put("chapters", parsed.chapters.size)
+                put("chars", parsed.chars)
+                put("parts", 1)
+            })
+            put("tocOnly", true)
+        }.toString()
+    }
+
+    /**
+     * 单章按需回传：`POST /api/m/ebook/chapter?sha1=&index=` 的请求体。
+     * 章节号越界返回 null，由调用方决定报错。
+     */
+    fun buildChapter(parsed: Parsed, sha1: String, index: Int): String? {
+        val ch = parsed.chapters.getOrNull(index) ?: return null
+        return JSONObject().apply {
+            put("schema", SCHEMA)
+            put("sha1", sha1)
+            put("index", index)
+            put("id", "ch" + (index + 1).toString().padStart(4, '0'))
+            put("title", ch.title.ifEmpty { "第 ${index + 1} 章" })
+            put("paragraphs", JSONArray().apply {
+                ch.paragraphs.forEach { b ->
+                    put(JSONObject().apply {
+                        put("k", b.k)
+                        put("t", b.t)
+                    })
+                }
+            })
+        }.toString()
+    }
 }
