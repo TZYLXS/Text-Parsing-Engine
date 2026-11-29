@@ -1,6 +1,7 @@
 'use strict';
 // ebook://<sha1> 的目录/正文渲染：只读 JSON，不再解析原文件
 const store = require('./store');
+const mdLib = require('../markdown');
 const { bookToMd } = require('./mdbook');
 
 function parseUrl(url) {
@@ -61,6 +62,7 @@ function content(dataDir, sha1, index) {
     next: index + 1 < book.toc.length ? book.toc[index + 1].title : '',
     prev: index > 0 ? book.toc[index - 1].title : '',
     paragraphs: paragraphsOf(chapter),
+    markdown: mdLib.paragraphsToMarkdown(chapter.paragraphs),
     cached: true,
     via: 'ebook-json',
   };

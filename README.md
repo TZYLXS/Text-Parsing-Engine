@@ -19,6 +19,7 @@ FnReader 2.0.7 debug 服务端 + yuedu-pro 2.0.6（2026-11-15，NAS `/vol4` + Mu
   老客户端的 `chapters[].paragraphs` 通道保持兼容，两条路可并存。
 - 兜底：无在线客户端、客户端迟迟不开工、解析中掉线时，服务端本地解析。
 - 渲染：服务端只读 JSON 输出目录与正文，不再碰原文件；另有整本 MD 导出供在线阅读/下载。
+- 接口：`/api/content` 在 `paragraphs` 之外新增 `markdown` 字段（整章 Markdown），本地电子书、订阅源、书源抓取都带。
 - 客户端解析：EPUB（EPUB2 NCX / EPUB3 nav）、MOBI6（PalmDOC 压缩、EXTH 元数据）、PDF 文本层（pdfbox-android）、TXT、MD。
 - 目录先行：客户端可只回传 part0（`tocOnly:true`），正文按需由 `ebook-chapter` 任务补齐。
 - PDF：文本层解析；中文 CID 字体导致乱码时，若系统装有 Ghostscript 会改用 `txtwrite` 重抽，

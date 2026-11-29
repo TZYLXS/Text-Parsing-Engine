@@ -144,4 +144,33 @@ function mdToChapters(src, fallbackTitle) {
   return chapters;
 }
 
-module.exports = { mdToHtml, mdToChapters, esc };
+/**
+ * 段落块 → Markdown（/api/content 的 markdown 字段用）
+ * k 取值与前端渲染一致：p / h1~h6 / quote / hr / img / pre
+ * 标题统一降成 ###，避免整章内再出现 # / ## 被当成章标题
+ */
+function paragraphsToMarkdown(paragraphs) {
+  const list = Array.isArray(paragraphs) ? paragraphs : [];
+  return list
+    .map((p) => {
+      const k = String((p && p.k) || 'p');
+      const t = String((p && p.t) || '');
+      if (k === 'hr') return '---';
+      if (k === 'img') {
+        if (!t) return '![]()';
+        // 服务端能直接访问的地址就写成图片链接，否则只留说明文字
+        if (/^(https?:)?\/\//.test(t) || t.startsWith('/') || t.startsWith('data:image/')) {
+          return '![插图](' + t + ')';
+        }
+        return '![' + t.replace(/[[\]()]/g, '') + ']()';
+      }
+      if (k === 'quote') return t ? '> ' + t : '';
+      if (k === 'pre') return t ? '```\n' + t + '\n```' : '';
+      if (/^h[1-6]$/.test(k)) return t ? '### ' + t : '';
+      return t;
+    })
+    .filter((s) => s !== '')
+    .join('\n\n');
+}
+
+module.exports = { mdToHtml, mdToChapters, esc, paragraphsToMarkdown };

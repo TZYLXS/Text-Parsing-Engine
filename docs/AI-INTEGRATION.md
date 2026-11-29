@@ -335,6 +335,8 @@ part0 的两条硬规则（3.0.0 起由 `local.js` 强制）：
 | `POST /api/m/ebook/chapter?sha1=&index=` | 目录先行（`toc-only`）后按需补单章正文，回 `{title,paragraphs}` |
 | `GET /api/ebook/pages?sha1=` / `GET /api/ebook/page/<sha1>/<n>` | PDF 分页图信息 / 单页图片 |
 
+`GET /api/content` 的返回多了一个 `markdown` 字段：`markdown.js` 的 `paragraphsToMarkdown` 把 `paragraphs` 转成整章 Markdown（标题降成 `###`、引用 `> `、分隔线 `---`、图片 `![插图](url)`）。本地电子书、`feed://` 订阅、书源抓取三条路径都会带；`mode=page` 的 PDF 原页返回单页图片的 Markdown。`paragraphs` 保持原样，前端可以任选其一。
+
 ### 4.5 MD 通道（客户端统一输出 Markdown）
 
 任务 payload 里 `output` 为 `"md"` 时，客户端不再回 `paragraphs`，改回 `chapters[].md`；两种形态都能被服务端接住：
