@@ -2,6 +2,7 @@
 // 软总线调度：有手机派任务，没手机/超时本地兜底
 const store = require('./store');
 const local = require('./local');
+const treclient = require('./treclient');
 
 const jobsBySha = new Map(); // sha1 -> { jobId, fellBack }
 const localQueue = [];
@@ -91,6 +92,46 @@ function dispatch(ctx, entry) {
   // 仅本机模式，或 TRE 代理解析开关关闭：也不派给手机
   if (mode === 'local' || cfg.treProxy === false) {
     enqueueLocal(ctx, entry, mode === 'local' ? 'local-mode' : 'tre-proxy-off');
+    return;
+  }
+
+  // 外部 TRE 解析客户端（解绑模式）：服务端只下发，解析与回传都在客户端模块
+  if (cfg.treClientUrl) {
+    store.upsertEntry(ctx.dataDir, { sha1: entry.sha1, status: 'parsing', source: 'tre-client', error: '' });
+    treclient
+      .push({
+        url: cfg.treClientUrl,
+        token: String(cfg.treClientToken || ctx.token()),
+        serviceBase: String(cfg.serviceBase || ''),
+        entry,
+        timeoutMs: Number(cfg.treClientTimeoutMs) || 15000,
+        log: ctx.log,
+      })
+      .then((r) => {
+        if (r.ok) {
+          // 接单成功：正文由客户端 POST /api/m/ebook/part 回传，这里只挂超时看护
+          const staleMs = Math.max(60000, (Number(cfg.treClientStaleMin) || 15) * 60 * 1000);
+          const timer = setTimeout(() => {
+            const fresh = store.getEntry(ctx.dataDir, entry.sha1);
+            if (!fresh || fresh.status === 'complete' || fresh.status === 'toc-only') return;
+            if (store.receivedParts(ctx.dataDir, entry.sha1).length) return;
+            enqueueLocal(ctx, entry, 'tre-client-timeout');
+          }, staleMs);
+          if (timer.unref) timer.unref();
+          return;
+        }
+        if (cfg.treClientFallback === false) {
+          store.upsertEntry(ctx.dataDir, {
+            sha1: entry.sha1,
+            status: 'failed',
+            source: 'tre-client',
+            error: 'tre-client-' + (r.error || 'failed'),
+          });
+          return;
+        }
+        enqueueLocal(ctx, entry, 'tre-client-' + (r.error || 'failed'));
+      })
+      .catch(() => enqueueLocal(ctx, entry, 'tre-client-error'));
     return;
   }
 

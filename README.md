@@ -43,16 +43,24 @@ server/ebook/            服务端引擎（Node.js，仅额外依赖 legado-web 
   text.js                TXT 解析
   mdbook.js              客户端 MD 归一：mdToBlocks / mdBookToChapters / 整本 MD 导出
   local.js               本机解析 + 客户端分片校验入库（含 part0 锁 / toc-only / MD 通道）
-  bus.js                 软总线调度、兜底、看门狗、模式开关、代理名单
+  bus.js                 软总线调度、兜底、看门狗、模式开关、代理名单、外部客户端下发
+  treclient.js           调用外部 TRE 解析客户端（POST /parse）与健康检查
   scan.js                目录扫描（含内部目录排除、权限放开、书架联动钩子）
   render.js              ebook://<sha1> 目录/正文渲染 + 整本 MD 导出
 server/markdown.js       Markdown 分章（local.js 依赖）
 server/txtrule.js        TXT 智能分章（local.js 依赖）
+client/
+  tre_client.py          独立解析客户端（HTTP 服务）：POST /parse、GET /health、GET /status
+  test_client.py         客户端端到端测试（假服务端 + 真解析 + 回传）
+proxy/
+  tre_proxy.py           NAS/服务器侧代理：轮询领任务、解析、分片回传（可独立跑）
 android/reference/
   FnReaderEbook.kt       安卓端 EPUB/MOBI/PDF/TXT/MD 解析、分片构造、toc-only 与单章回传（参考实现）
   FnReaderPdf.kt         安卓端 PDF 文本层解析（依赖 pdfbox-android）
 tests/
   md-channel.js          MD 通道自测：分章回传 / 整本回传 / 老通道兼容 / part0 锁
+  dispatch.js            调度自测：代理名单 / PDF 阈值 / 无设备兜底
+  treclient.js           外部客户端下发、健康检查、失败回落
 docs/
   AI-INTEGRATION.md      给另一个 AI 的完整接入说明（主文档）
 ```
@@ -96,6 +104,44 @@ implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 // Application.onCreate，中文 CID 的 CMap 靠这一步
 PDFBoxResourceLoader.init(applicationContext)
 ```
+
+## 客户端模块（解析与服务端解绑）
+
+服务端不再自己解析原文件，只保留调度与存储；解析跑在独立进程 `client/tre_client.py`，两条接口：
+
+```jsonc
+// 服务端 → 客户端
+POST /parse
+{ "sha1": "...", "name": "书名", "format": "epub", "size": 1048576,
+  "fileUrl": "/api/m/ebook/file/<sha1>", "token": "<apiToken>",
+  "serviceBase": "http://<服务端>:1123", "output": "md" }
+
+// 客户端 → 服务端（与手机客户端同一套回传接口）
+POST /api/m/ebook/part?sha1=&seq=&total=
+{ "schema": "fnreader.ebook.v1", "sha1": "...", "seq": 0, "total": 1,
+  "chapters": [{ "index": 0, "md": "整章 Markdown" }] }
+```
+
+客户端另有 `GET /health`（返回版本与支持格式）和 `GET /status?sha1=`（单本状态），服务端不用轮询也能观测。
+
+启动客户端：
+
+```bash
+python client/tre_client.py --service http://10.5.4.70:1123 --token <apiToken> --port 7801
+```
+
+服务端配置（`DEFAULT_CONFIG`）：
+
+```js
+treClientUrl: '',              // 非空即启用解绑模式，如 http://10.5.4.70:7801
+treClientToken: '',            // 留空沿用 apiToken
+serviceBase: '',               // 客户端回传用的服务端地址，必须客户端可达
+treClientTimeoutMs: 15000,     // 只等接单确认，不等解析完成
+treClientStaleMin: 15,         // 接单后多久没有分片算卡死
+treClientFallback: true,       // 客户端不可达/卡死时回落本机解析
+```
+
+`bus.js` 在 `treClientUrl` 非空时优先下发；客户端挂掉或超时未回传就回落本机，`treClientFallback: false` 则直接标失败。`ebookMode: 'local'` 时仍然全部本机解析，不受影响。
 
 ## 接入
 

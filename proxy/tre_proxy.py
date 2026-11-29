@@ -745,7 +745,8 @@ def build_whole_md(sha1: str, fmt: str, name: str, meta: dict, chapters: List[Ch
     if meta.get("author"):
         head += "> 作者：" + meta["author"] + "\n\n"
     body = "\n\n".join("## " + (ch.title or "正文") + "\n\n" + chapter_to_md(ch) for ch in chapters)
-    return {"schema": SCHEMA, "sha1": sha1, "format": fmt, "name": name, "meta": meta, "md": head + body}
+    return {"schema": SCHEMA, "sha1": sha1, "format": fmt, "name": name,
+            "meta": meta, "output": "md", "md": head + body}
 
 
 # ---------------------------------------------------------------------------

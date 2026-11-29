@@ -116,6 +116,13 @@ ebookJobTtlMs: 600000,
 clientProxyFormats: ['epub', 'mobi', 'pdf', 'txt', 'md'],
 // PDF 走手机体积上限（MB），超限回落服务端；0 = 不限
 clientProxyPdfMaxMB: 20,
+// 外部 TRE 解析客户端（解绑模式）：非空则优先下发，服务端不再解析
+treClientUrl: '',
+treClientToken: '',
+serviceBase: '',
+treClientTimeoutMs: 15000,
+treClientStaleMin: 15,
+treClientFallback: true,
 ```
 
 `ebookDir` 留空时 `scan.js` 会退回 `<downloadDir>/ebook`。部署时把 `ebookDir` 指向独立目录，
@@ -251,6 +258,27 @@ node node_modules/esbuild/bin/esbuild src/server.js \
 ```
 
 `--outfile` 必须用等号，路径用正斜杠，否则 esbuild 会把参数当非法 flag。
+
+### 3.9 解绑：解析交给外部客户端
+
+服务端只留调度与存储，`server/ebook/treclient.js` 把书推给 `client/tre_client.py`：
+
+```
+bus.dispatch → treclient.push(POST <treClientUrl>/parse)
+                 { sha1, name, format, size, fileUrl, token, serviceBase, output:"md" }
+              ← 客户端异步接单（202）
+客户端      → GET  <serviceBase><fileUrl>（X-Api-Token 下载原文件）
+            → 本地解析 EPUB/MOBI/PDF/TXT/MD → Markdown
+            → POST <serviceBase>/api/m/ebook/part?sha1=&seq=&total=（回传）
+```
+
+要点：
+
+- `/parse` 只返回“接单”，解析进度由回传分片体现；`treClientStaleMin` 内没有任何分片视为卡死，回落本机；
+- `serviceBase` 必须是客户端能访问到的服务端地址，用 `127.0.0.1` 会回传到客户端自己；
+- 回传走的是普通客户端的 part 接口，part0 锁、`toc-locked`、整本 `md`、分章 `chapters[].md` 全部照旧；
+- 客户端鉴权 `X-Api-Token` 与 `apiToken` 一致，`treClientToken` 留空时沿用；
+- `ebookMode:'local'` 优先于一切，解绑模式不生效。
 
 ---
 
