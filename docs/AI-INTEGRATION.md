@@ -112,6 +112,10 @@ ebookFallbackAfterMin: 10,
 ebookOfflineGraceSec: 120,
 ebookLocalConcurrency: 2,
 ebookJobTtlMs: 600000,
+// 哪些格式派给手机代理解析；不写默认 epub/mobi/pdf/txt/md
+clientProxyFormats: ['epub', 'mobi', 'pdf', 'txt', 'md'],
+// PDF 走手机体积上限（MB），超限回落服务端；0 = 不限
+clientProxyPdfMaxMB: 20,
 ```
 
 `ebookDir` 留空时 `scan.js` 会退回 `<downloadDir>/ebook`。部署时把 `ebookDir` 指向独立目录，
@@ -331,6 +335,24 @@ part0 的两条硬规则（3.0.0 起由 `local.js` 强制）：
 | `POST /api/m/ebook/chapter?sha1=&index=` | 目录先行（`toc-only`）后按需补单章正文，回 `{title,paragraphs}` |
 | `GET /api/ebook/pages?sha1=` / `GET /api/ebook/page/<sha1>/<n>` | PDF 分页图信息 / 单页图片 |
 
+### 4.5 MD 通道（客户端统一输出 Markdown）
+
+任务 payload 里 `output` 为 `"md"` 时，客户端不再回 `paragraphs`，改回 `chapters[].md`；两种形态都能被服务端接住：
+
+| 形态 | 请求体 | 服务端行为 |
+| --- | --- | --- |
+| 分章 | `{schema,sha1,seq,total,chapters:[{index,md}]}`，part0 仍给 `toc[]` | `mdbook.js` 的 `mdToBlocks` 逐章切块，沿用 toc |
+| 整本 | `{schema,sha1,md:"整本 Markdown",meta}`，`total=1`，可无 `toc` | `mdBookToChapters` 按 `#`/`##` 切章，自动建目录 |
+
+约束：
+
+- 单章 MD 禁用 `#`/`##` 作标题（会被当章名再切一次），用 `###` 及以下；
+- 图片 `![说明]()` 占位，v1 不传图片二进制；
+- 整本 MD 上限 64 MB，超了请改分章；
+- `toc-locked` 同样生效，part0 或整本 MD 只认第一次。
+
+服务端入口：`local.acceptPart` 自动识别，`local.acceptWholeMd` 处理整本；`render.md(dataDir, sha1)` 可导出整本 MD 供在线阅读/下载。自测脚本 `tests/md-channel.js`。
+
 ---
 
 ## 5. 安卓端接入（yuedu-pro / APK）
@@ -345,6 +367,10 @@ object FnReaderEbook {
     const val SCHEMA = "fnreader.ebook.v1"
     fun parse(file: File, format: String, fallbackName: String): Parsed
     fun buildParts(parsed: Parsed, sha1: String, format: String, name: String): List<String>
+    // MD 通道：part0 照旧，正文片回 chapters[].md
+    fun buildMdParts(parsed: Parsed, sha1: String, format: String, name: String): List<String>
+    // 小书整本一次回传 {schema,sha1,md,meta}
+    fun buildWholeMd(parsed: Parsed, sha1: String, format: String, name: String): String
     // 目录先行：只发 part0（tocOnly:true、total=1）
     fun buildTocOnlyPart(parsed: Parsed, sha1: String, format: String, name: String): String
     // 单章按需回传：POST /api/m/ebook/chapter?sha1=&index=
@@ -352,8 +378,21 @@ object FnReaderEbook {
 }
 ```
 
-`parse` 只处理 `epub` 和 `mobi/azw`，其他格式抛 `EbookException("unsupported")`。
-`buildParts` 返回 part0 + 正文分片，`total` 已算好。
+`parse` 覆盖 `epub` / `mobi|azw|prc` / `pdf` / `txt` / `md|markdown`，`azw3` 归一成 mobi 后由版本号判定 KF8，照样抛 `kf8-unsupported`。
+`buildParts` 返回 part0 + 正文分片（JSON 通道），`buildMdParts` 结构相同但正文换成 MD（MD 通道），`total` 都已算好。任务 payload 的 `output` 决定走哪套。
+
+PDF 需要另复制 `android/reference/FnReaderPdf.kt` 并加依赖：
+
+```gradle
+implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+```
+
+```kotlin
+// Application.onCreate
+PDFBoxResourceLoader.init(applicationContext)
+```
+
+`FnReaderPdf` 每 8 页合章，整本无文本层抛 `no-text-layer`，由服务端转分页图或提示 OCR。
 
 解析要点（改代码时不要破坏）：
 
@@ -464,7 +503,11 @@ finally 删除临时文件
 node -e "require('./legado-web/app/server/src/ebook/local')"
 node -e "require('./legado-web/app/server/src/ebook/bus')"
 node -e "require('./legado-web/app/server/src/ebook/scan')"
+# MD 通道端到端（需 cheerio，指到 legado-web 的 node_modules）
+NODE_PATH=<legado-web>/node_modules node tests/md-channel.js
 ```
+
+`tests/md-channel.js` 覆盖五件事：分章 MD 收齐、整本 MD 单次回传、老 `paragraphs` 通道不回归、part0 锁、代码块切块。
 
 ### 7.2 服务端本地兜底（无设备）
 

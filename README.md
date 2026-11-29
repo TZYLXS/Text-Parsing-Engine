@@ -14,15 +14,19 @@ FnReader 2.0.7 debug 服务端 + yuedu-pro 2.0.6（2026-11-15，NAS `/vol4` + Mu
 ## 能力
 
 - 目录扫描：定时扫描配置目录，识别 `.epub` `.mobi` `.prc` `.azw` `.azw3` `.pdf` `.txt` `.md` `.markdown`。
-- 任务派发：EPUB / MOBI 优先派给在线客户端，整本下发，客户端分片回传 JSON。
+- 任务派发：常见格式（EPUB / MOBI / PRC / AZW / PDF / TXT / MD）优先派给在线客户端，整本下发，客户端解码后回传。
+- MD 通道：客户端把正文统一输出成 Markdown 回传（`chapters[].md` 或整本 `md`），服务端只做切章与渲染；
+  老客户端的 `chapters[].paragraphs` 通道保持兼容，两条路可并存。
 - 兜底：无在线客户端、客户端迟迟不开工、解析中掉线时，服务端本地解析。
-- 渲染：服务端只读 JSON 输出目录与正文，不再碰原文件。
-- 客户端解析：EPUB（EPUB2 NCX / EPUB3 nav）、MOBI6（PalmDOC 压缩、EXTH 元数据）。
+- 渲染：服务端只读 JSON 输出目录与正文，不再碰原文件；另有整本 MD 导出供在线阅读/下载。
+- 客户端解析：EPUB（EPUB2 NCX / EPUB3 nav）、MOBI6（PalmDOC 压缩、EXTH 元数据）、PDF 文本层（pdfbox-android）、TXT、MD。
 - 目录先行：客户端可只回传 part0（`tocOnly:true`），正文按需由 `ebook-chapter` 任务补齐。
 - PDF：文本层解析；中文 CID 字体导致乱码时，若系统装有 Ghostscript 会改用 `txtwrite` 重抽，
   仍失败则返回 `font-encoding`；分页图由 `pdfpages.js` 生成。
 - TXT / MD：优先按章节规则智能分章（`txtrule.js` / `markdown.js`），识别不出才整本单章。
 - 模式开关：`ebookMode = proxy | local | off`，另有 `treProxy` 控制是否派给 TRE 类代理。
+- 代理名单：`clientProxyFormats` 指定哪些格式走手机（默认 EPUB/MOBI/PDF/TXT/MD），
+  `clientProxyPdfMaxMB` 给 PDF 设体积上限（默认 20，超限回落服务端，0 表示不限）。
 - 不支持：KF8/AZW3（客户端返回 `kf8-unsupported`）、图片二进制（v1 只保留占位）。
 
 ## 仓库结构
@@ -36,14 +40,18 @@ server/ebook/            服务端引擎（Node.js，仅额外依赖 legado-web 
   pdf.js                 PDF 文本层解析（含 Ghostscript 兜底）
   pdfpages.js            PDF 分页图片生成
   text.js                TXT 解析
-  local.js               本机解析 + 客户端分片校验入库（含 part0 锁 / toc-only）
-  bus.js                 软总线调度、兜底、看门狗、模式开关
+  mdbook.js              客户端 MD 归一：mdToBlocks / mdBookToChapters / 整本 MD 导出
+  local.js               本机解析 + 客户端分片校验入库（含 part0 锁 / toc-only / MD 通道）
+  bus.js                 软总线调度、兜底、看门狗、模式开关、代理名单
   scan.js                目录扫描（含内部目录排除、权限放开、书架联动钩子）
-  render.js              ebook://<sha1> 目录/正文渲染
+  render.js              ebook://<sha1> 目录/正文渲染 + 整本 MD 导出
 server/markdown.js       Markdown 分章（local.js 依赖）
 server/txtrule.js        TXT 智能分章（local.js 依赖）
 android/reference/
-  FnReaderEbook.kt       安卓端 EPUB/MOBI 解析、分片构造、toc-only 与单章回传（参考实现）
+  FnReaderEbook.kt       安卓端 EPUB/MOBI/PDF/TXT/MD 解析、分片构造、toc-only 与单章回传（参考实现）
+  FnReaderPdf.kt         安卓端 PDF 文本层解析（依赖 pdfbox-android）
+tests/
+  md-channel.js          MD 通道自测：分章回传 / 整本回传 / 老通道兼容 / part0 锁
 docs/
   AI-INTEGRATION.md      给另一个 AI 的完整接入说明（主文档）
 ```
@@ -54,6 +62,39 @@ docs/
 - 只需要纯解析库、不要软总线：可以只取 `epub.js` / `mobi.js` / `pdf.js` / `text.js` / `markdown.js` /
   `txtrule.js` 和 `local.js`。
 - 安卓端已经有自己的解析器：可以只接服务端 + 协议，客户端按 `AI-INTEGRATION.md` 的 JSON 契约实现。
+
+## MD 通道（客户端统一输出）
+
+服务端下发的 `ebook-parse` payload 里带 `output: "md"`，客户端按 Markdown 回传，服务端只负责切章和渲染：
+
+```jsonc
+// part0：目录照旧，服务端据此先建目录
+{ "schema": "fnreader.ebook.v1", "sha1": "...", "format": "pdf",
+  "meta": { "title": "书名" }, "toc": [{ "title": "第一章", "level": 1 }],
+  "output": "md", "stats": { "chapters": 12, "parts": 3 } }
+
+// partN：正文改成 MD 字符串
+{ "schema": "fnreader.ebook.v1", "sha1": "...", "seq": 1, "total": 3,
+  "chapters": [{ "index": 0, "md": "正文第一段。\n\n### 小标题\n\n> 引用一句" }] }
+
+// 或者小书整本一次（服务端自己按 # / ## 切章）
+{ "schema": "fnreader.ebook.v1", "sha1": "...", "md": "# 书名\n\n## 第一章\n\n正文..." }
+```
+
+两条约定必须守住：单章 MD 里不要用 `#` / `##` 作标题（服务端会当成章名再切一次），用 `###` 及以下；图片用 `![说明]()` 占位，v1 不落图片二进制。
+
+服务端 `mdbook.js` 把 MD 转成段落块（`p / h1~h6 / quote / hr / img / pre`），写盘结构不变，`ebook://<sha1>` 照旧渲染；老客户端的 `chapters[].paragraphs` 通道同时可用，不做迁移也跑得动。
+
+安卓端 PDF 需要两处东西：
+
+```gradle
+implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+```
+
+```kotlin
+// Application.onCreate，中文 CID 的 CMap 靠这一步
+PDFBoxResourceLoader.init(applicationContext)
+```
 
 ## 接入
 

@@ -9,6 +9,7 @@ const { mdToChapters } = require('../markdown');
 const { splitTxtChapters } = require('../txtrule');
 const { clean } = require('./html');
 const store = require('./store');
+const { normalizeMd, mdToBlocks, mdBookToChapters, bookToMd } = require('./mdbook');
 
 const SCHEMA = 'fnreader.ebook.v1';
 
@@ -100,6 +101,58 @@ function parseLocal(dataDir, entry) {
   return { chapters: toc.length, chars: stats.chars, meta: book.meta, toc };
 }
 
+/** 客户端整本 MD 一次回传：切章 → 建目录 → 落盘（source=device） */
+function acceptWholeMd(dataDir, entry, payload, total) {
+  const md = normalizeMd(payload.md);
+  if (!md) throw fail('empty-md', '整本 MD 为空');
+  if (md.length > 64 * 1024 * 1024) throw fail('too-large', '整本 MD 超过 64MB，请改用分章回传');
+  // part0 已存在时同样锁住，避免新旧目录串章
+  if (store.readBook(dataDir, entry.sha1) && store.receivedParts(dataDir, entry.sha1).length > 0) {
+    throw fail('toc-locked', 'part0 已存在，重传会导致章节串位；需要重建请先调 /api/ebook/reparse');
+  }
+  const chapters = mdBookToChapters(md, entry.name);
+  if (chapters.length > 3000) throw fail('too-large', `章节数超过 3000：${chapters.length}`);
+  const toc = buildToc(chapters);
+  const chars = chapters.reduce((n, c) => n + c.paragraphs.reduce((m, p) => m + String(p.t || '').length, 0), 0);
+  const book = {
+    schema: SCHEMA,
+    sha1: entry.sha1,
+    format: entry.format,
+    name: entry.name,
+    meta: { ...(payload.meta || {}), title: clean((payload.meta || {}).title || entry.name) },
+    output: 'md',
+    toc,
+    stats: { chapters: toc.length, chars, parts: 1, mdChars: md.length },
+    source: 'device',
+    status: 'complete',
+    updatedAt: Date.now(),
+  };
+  store.resetChapters(dataDir, entry.sha1);
+  store.writeBook(dataDir, entry.sha1, book);
+  chapters.forEach((ch, index) => {
+    store.writeChapter(dataDir, entry.sha1, {
+      schema: SCHEMA,
+      sha1: entry.sha1,
+      index,
+      id: toc[index].id,
+      title: toc[index].title,
+      paragraphs: ch.paragraphs,
+    });
+  });
+  store.markPart(dataDir, entry.sha1, 0);
+  store.upsertEntry(dataDir, {
+    sha1: entry.sha1,
+    status: 'complete',
+    source: 'device',
+    chapters: toc.length,
+    parts: 1,
+    totalParts: 1,
+    error: '',
+    output: 'md',
+  });
+  return { chapters: toc.length, total: total || 1, complete: true, md: true };
+}
+
 /** 校验客户端上传的分片并写盘 */
 function acceptPart(dataDir, entry, seq, total, payload) {
   if (!payload || payload.schema !== SCHEMA) throw fail('schema', 'schema 不匹配');
@@ -108,7 +161,11 @@ function acceptPart(dataDir, entry, seq, total, payload) {
   if (!Number.isInteger(seq) || seq < 0 || seq >= total) throw fail('seq', 'seq 不合法');
 
   if (seq === 0) {
-    if (!Array.isArray(payload.toc) || !payload.toc.length) throw fail('toc', 'part0 缺少 toc');
+    // MD 通道：客户端只回整本 MD，不先给 toc，由服务端切章
+    if (!Array.isArray(payload.toc) || !payload.toc.length) {
+      if (typeof payload.md === 'string' && payload.md.trim()) return acceptWholeMd(dataDir, entry, payload, total);
+      throw fail('toc', 'part0 缺少 toc');
+    }
     if (payload.toc.length > 3000) throw fail('too-large', '目录超过 3000 条');
     // part0 只能传一次：已有登记/章节时拒绝重传，避免新旧目录串章
     if (store.readBook(dataDir, entry.sha1) && store.receivedParts(dataDir, entry.sha1).length > 0) {
@@ -162,8 +219,18 @@ function acceptPart(dataDir, entry, seq, total, payload) {
   for (const ch of payload.chapters) {
     const index = Number(ch.index);
     if (!Number.isInteger(index) || index < 0 || index >= book.toc.length) throw fail('index', '章节号越界');
-    if (!Array.isArray(ch.paragraphs)) throw fail('paragraphs', '章节缺少 paragraphs');
-    const paragraphs = ch.paragraphs
+    let paragraphs;
+    if (Array.isArray(ch.paragraphs)) {
+      // 老通道：客户端直接回段落块
+      paragraphs = ch.paragraphs;
+    } else if (typeof ch.md === 'string') {
+      // MD 通道：客户端回整章 Markdown，服务端切块
+      paragraphs = mdToBlocks(ch.md);
+    } else {
+      throw fail('paragraphs', '章节缺少 paragraphs / md');
+    }
+    if (paragraphs.length > 2000) throw fail('too-large', '单章段落超过 2000');
+    paragraphs = paragraphs
       .map((p) => ({ k: String((p && p.k) || 'p').slice(0, 8), t: String((p && p.t) || '') }))
       .filter((p) => p.t || p.k === 'hr');
     store.writeChapter(dataDir, entry.sha1, {
@@ -201,4 +268,4 @@ function acceptPart(dataDir, entry, seq, total, payload) {
   return { chapters: book.toc.length, total, received, complete };
 }
 
-module.exports = { SCHEMA, parseLocal, acceptPart, parseByFormat };
+module.exports = { SCHEMA, parseLocal, acceptPart, acceptWholeMd, parseByFormat };

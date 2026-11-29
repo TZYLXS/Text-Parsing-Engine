@@ -9,16 +9,19 @@ import org.jsoup.nodes.TextNode
 import org.jsoup.parser.Parser
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.charset.Charset
 import java.util.zip.ZipFile
 
 /**
  * 本地电子书解析（服务端软总线 ebook-parse 任务）
  *
- * 只负责 EPUB / MOBI 两种格式，产出服务端约定的 fnreader.ebook.v1 结构：
- *   part0 = { schema, sha1, format, meta, toc[], stats }
- *   partN = { schema, sha1, seq, total, chapters[{index,id,title,paragraphs[{k,t}]}] }
- * 段落 k 取值：p / h1~h6 / quote / hr / img。
- * PDF / TXT 由服务端本机解析，不会派到手机。
+ * 覆盖 EPUB / MOBI(AZW) / PDF / TXT / MD，两种回传格式二选一：
+ *   json 通道（老）：part0 = { schema, sha1, format, meta, toc[], stats }
+ *                    partN = { schema, sha1, seq, total, chapters[{index,title,paragraphs[{k,t}]}] }
+ *   md   通道（新）：part0 同上；partN = { schema, sha1, seq, total, chapters[{index, md:"整章 Markdown"}] }
+ *                    或整本一次 { schema, sha1, md:"整本 Markdown" }
+ * 任务 payload 里 `output=md` 时走 md 通道，服务端只做切章与渲染。
+ * 段落 k 取值：p / h1~h6 / quote / hr / img / pre。
  */
 object FnReaderEbook {
 
@@ -48,7 +51,11 @@ object FnReaderEbook {
 
     fun parse(file: File, format: String, fallbackName: String): Parsed = when (format.lowercase()) {
         "epub" -> parseEpub(file, fallbackName)
-        "mobi", "azw" -> parseMobi(file, fallbackName)
+        "mobi", "azw", "prc" -> parseMobi(file, fallbackName)
+        // PDF 需要 pdfbox-android 依赖，见 FnReaderPdf.kt 头部说明
+        "pdf" -> FnReaderPdf.parse(file, fallbackName)
+        "txt" -> parseTxt(file, fallbackName)
+        "md", "markdown" -> parseMarkdown(file, fallbackName)
         else -> throw EbookException("unsupported", "手机端不解析 $format，交给服务端")
     }
 
@@ -211,6 +218,90 @@ object FnReaderEbook {
     private fun decodePath(name: String): String = runCatching {
         java.net.URLDecoder.decode(name, "UTF-8")
     }.getOrDefault(name)
+
+    // ---------------- TXT ----------------
+
+    /** 第X章 / 第X回 / 第X节 / 第X卷，行首匹配，行不长于 40 字才算标题 */
+    private val txtHeadingRe = Regex("^第[0-9一二三四五六七八九十百千零〇两]{1,8}[章回节卷篇][\\s:：、.．-]*.+$")
+
+    /** UTF-8 优先，出现替换符再按 GB18030 兜底 */
+    private fun decodeTxt(bytes: ByteArray): String {
+        val utf8 = runCatching { String(bytes, Charsets.UTF_8) }.getOrNull()
+        if (utf8 != null && !utf8.contains('\uFFFD')) return utf8.replace("\u0000", "")
+        return runCatching { String(bytes, Charset.forName("GB18030")) }.getOrNull()
+            ?: (utf8 ?: "").replace("\u0000", "")
+    }
+
+    private fun parseTxt(file: File, fallbackName: String): Parsed {
+        val text = decodeTxt(file.readBytes()).replace("\r\n", "\n").replace('\r', '\n')
+        if (text.isBlank()) throw EbookException("corrupt", "TXT 是空文件")
+        val chapters = ArrayList<Chapter>()
+        var title = fallbackName.ifEmpty { "正文" }
+        var buf = ArrayList<Block>()
+        fun flush() {
+            if (buf.isNotEmpty()) {
+                chapters.add(Chapter(title, 1, buf))
+                buf = ArrayList()
+            }
+        }
+        for (raw in text.split('\n')) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            if (line.length <= 40 && txtHeadingRe.matches(line)) {
+                flush()
+                title = line
+            } else {
+                buf.add(Block("p", line))
+            }
+        }
+        flush()
+        if (chapters.isEmpty()) {
+            throw EbookException("corrupt", "TXT 解析不出任何章节")
+        }
+        return Parsed(JSONObject().put("title", fallbackName).put("author", ""), chapters, text.length)
+    }
+
+    // ---------------- Markdown ----------------
+
+    private fun parseMarkdown(file: File, fallbackName: String): Parsed {
+        val text = decodeTxt(file.readBytes()).replace("\r\n", "\n")
+        if (text.isBlank()) throw EbookException("corrupt", "MD 是空文件")
+        val chapters = ArrayList<Chapter>()
+        var title = fallbackName.ifEmpty { "正文" }
+        var buf = ArrayList<Block>()
+        var inFence = false
+        fun flush() {
+            if (buf.isNotEmpty()) {
+                chapters.add(Chapter(title, 1, buf))
+                buf = ArrayList()
+            }
+        }
+        for (raw in text.split('\n')) {
+            if (raw.trimStart().startsWith("```")) inFence = !inFence
+            val h12 = if (!inFence) Regex("^(#{1,2})\\s+(.*)$").find(raw) else null
+            if (h12 != null) {
+                flush()
+                title = h12.groupValues[2].trim().ifEmpty { title }
+                continue
+            }
+            val t = raw.trim()
+            if (t.isEmpty()) continue
+            when {
+                t == "---" || t == "***" || t == "___" -> buf.add(Block("hr", ""))
+                t.startsWith(">") -> buf.add(Block("quote", t.removePrefix(">").trim()))
+                !inFence && Regex("^(#{3,6})\\s+(.*)$").matches(t) -> {
+                    val m = Regex("^(#{3,6})\\s+(.*)$").find(t)!!
+                    buf.add(Block("h" + m.groupValues[1].length, m.groupValues[2].trim()))
+                }
+                else -> buf.add(Block("p", t))
+            }
+        }
+        flush()
+        if (chapters.isEmpty()) {
+            throw EbookException("corrupt", "MD 解析不出任何章节")
+        }
+        return Parsed(JSONObject().put("title", fallbackName).put("author", ""), chapters, text.length)
+    }
 
     // ---------------- MOBI ----------------
 
@@ -607,6 +698,110 @@ object FnReaderEbook {
         }
         return parts
     }
+    // ---------------- MD 通道 ----------------
+
+    /** 段落块 → Markdown 行；标题统一降到 ###，避免服务端把 # / ## 当章名再切一次 */
+    fun blockToMd(b: Block): String? = when {
+        b.k == "hr" -> "---"
+        b.k == "img" -> if (b.t.isEmpty()) "![]()" else "![${b.t.replace("]", "")}]()"
+        b.k == "quote" -> "> " + b.t
+        b.k == "pre" -> "```\n" + b.t + "\n```"
+        b.k.length == 2 && b.k[0] == 'h' -> "### " + b.t
+        else -> b.t
+    }
+
+    fun chapterToMd(ch: Chapter): String =
+        ch.paragraphs.mapNotNull { blockToMd(it) }.filter { it.isNotEmpty() }.joinToString("\n\n")
+
+    /**
+     * MD 分片：part0 与 json 通道一致（toc/meta 让服务端先建目录），
+     * 正文片把 chapters[].paragraphs 换成 chapters[].md。
+     */
+    fun buildMdParts(parsed: Parsed, sha1: String, format: String, name: String): List<String> {
+        data class Draft(val obj: JSONObject, val size: Int)
+
+        val drafts = ArrayList<Draft>()
+        parsed.chapters.forEachIndexed { index, ch ->
+            val obj = JSONObject().apply {
+                put("index", index)
+                put("md", chapterToMd(ch))
+            }
+            drafts.add(Draft(obj, obj.toString().toByteArray(Charsets.UTF_8).size))
+        }
+
+        val groups = ArrayList<List<JSONObject>>()
+        var group = ArrayList<JSONObject>()
+        var groupBytes = 0
+        for (d in drafts) {
+            if (group.size >= 50 || (groupBytes + d.size > 2 * 1024 * 1024 && group.isNotEmpty())) {
+                groups.add(group)
+                group = ArrayList()
+                groupBytes = 0
+            }
+            group.add(d.obj)
+            groupBytes += d.size
+        }
+        if (group.isNotEmpty()) groups.add(group)
+
+        val total = 1 + groups.size
+        val toc = JSONArray()
+        parsed.chapters.forEachIndexed { index, ch ->
+            toc.put(JSONObject().apply {
+                put("id", "ch" + (index + 1).toString().padStart(4, '0'))
+                put("title", ch.title.ifEmpty { "第 ${index + 1} 章" })
+                put("level", ch.level.coerceIn(1, 6))
+                put("index", index)
+            })
+        }
+        val part0 = JSONObject().apply {
+            put("schema", SCHEMA)
+            put("sha1", sha1)
+            put("format", format)
+            put("name", name)
+            put("meta", parsed.meta)
+            put("toc", toc)
+            put("output", "md")
+            put("stats", JSONObject().apply {
+                put("chapters", parsed.chapters.size)
+                put("chars", parsed.chars)
+                put("parts", total)
+            })
+        }.toString()
+
+        val parts = ArrayList<String>()
+        parts.add(part0)
+        groups.forEachIndexed { i, chapters ->
+            parts.add(JSONObject().apply {
+                put("schema", SCHEMA)
+                put("sha1", sha1)
+                put("seq", i + 1)
+                put("total", total)
+                put("chapters", JSONArray(chapters))
+            }.toString())
+        }
+        return parts
+    }
+
+    /** 整本一次回传（小书省事）：{schema, sha1, md, meta}，切章由服务端做 */
+    fun buildWholeMd(parsed: Parsed, sha1: String, format: String, name: String): String {
+        val head = buildString {
+            append("# ").append(parsed.meta.optString("title", name)).append("\n\n")
+            val author = parsed.meta.optString("author", "")
+            if (author.isNotEmpty()) append("> 作者：").append(author).append("\n\n")
+        }
+        val body = parsed.chapters.joinToString("\n\n") { ch ->
+            "## " + ch.title.ifEmpty { "第 1 章" } + "\n\n" + chapterToMd(ch)
+        }
+        return JSONObject().apply {
+            put("schema", SCHEMA)
+            put("sha1", sha1)
+            put("format", format)
+            put("name", name)
+            put("meta", parsed.meta)
+            put("md", head + body)
+        }.toString()
+    }
+
     /**
      * 目录先行（toc-only）：只发 part0，正文等飞牛按需来要。
      *

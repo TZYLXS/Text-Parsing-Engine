@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const store = require('./store');
 const bus = require('./bus');
 
-const EXTS = ['.epub', '.mobi', '.azw', '.azw3', '.prc', '.pdf', '.txt'];
+const EXTS = ['.epub', '.mobi', '.azw', '.azw3', '.prc', '.pdf', '.txt', '.md', '.markdown'];
 const SKIP_DIRS = new Set(['@eaDir', '#recycle', '.@#', '.git', 'node_modules']);
 
 function ebookDir(ctx) {

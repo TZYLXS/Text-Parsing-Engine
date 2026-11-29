@@ -1,6 +1,7 @@
 'use strict';
 // ebook://<sha1> 的目录/正文渲染：只读 JSON，不再解析原文件
 const store = require('./store');
+const { bookToMd } = require('./mdbook');
 
 function parseUrl(url) {
   const s = String(url || '');
@@ -65,4 +66,22 @@ function content(dataDir, sha1, index) {
   };
 }
 
-module.exports = { parseUrl, toc, content };
+/** 整本导出为在线 MD：/api/ebook/md/<sha1> 之类的在线阅读/下载入口用 */
+function md(dataDir, sha1) {
+  const book = store.readBook(dataDir, sha1);
+  if (!book || !Array.isArray(book.toc) || !book.toc.length) return null;
+  const chapters = [];
+  for (let i = 0; i < book.toc.length; i++) {
+    const ch = store.readChapter(dataDir, sha1, i);
+    chapters.push({ index: i, title: (ch && ch.title) || book.toc[i].title, paragraphs: (ch && ch.paragraphs) || [] });
+  }
+  return {
+    name: book.name,
+    format: book.format,
+    source: book.source || '',
+    status: book.status || '',
+    text: bookToMd(book, chapters),
+  };
+}
+
+module.exports = { parseUrl, toc, content, md };

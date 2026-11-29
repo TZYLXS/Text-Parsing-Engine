@@ -75,12 +75,20 @@ function dispatch(ctx, entry) {
   const existing = jobsBySha.get(entry.sha1);
   if (existing) return;
   if (entry.status === 'complete' || entry.status === 'parsing' || entry.status === 'toc-only') return;
-  // PDF/TXT 手机端不解析，直接本机处理；只有 EPUB/MOBI 才值得走软总线
-  if (entry.format !== 'epub' && entry.format !== 'mobi') {
+  // 客户端代理解析名单：默认常见格式全走手机；PDF 另有体积上限，超限回落服务端
+  const proxyFormats = Array.isArray(cfg.clientProxyFormats) && cfg.clientProxyFormats.length
+    ? cfg.clientProxyFormats.map((s) => String(s).toLowerCase())
+    : ['epub', 'mobi', 'pdf', 'txt', 'md'];
+  if (!proxyFormats.includes(String(entry.format || '').toLowerCase())) {
     enqueueLocal(ctx, entry, 'server-format');
     return;
   }
-  // 仅本机模式，或 TRE 代理解析开关关闭：EPUB/MOBI 也不派给手机
+  const pdfMaxMB = Number.isFinite(Number(cfg.clientProxyPdfMaxMB)) ? Number(cfg.clientProxyPdfMaxMB) : 20;
+  if (entry.format === 'pdf' && pdfMaxMB > 0 && Number(entry.size) > pdfMaxMB * 1024 * 1024) {
+    enqueueLocal(ctx, entry, 'pdf-too-large');
+    return;
+  }
+  // 仅本机模式，或 TRE 代理解析开关关闭：也不派给手机
   if (mode === 'local' || cfg.treProxy === false) {
     enqueueLocal(ctx, entry, mode === 'local' ? 'local-mode' : 'tre-proxy-off');
     return;
@@ -107,6 +115,14 @@ function dispatch(ctx, entry) {
     token: ctx.token(),
     schema: local.SCHEMA,
     partMaxBytes: 4194304,
+    // 统一输出 Markdown：客户端解码完正文按 MD 回传，服务端只切章渲染
+    output: 'md',
+    md: {
+      part: 'chapters[].md',
+      whole: 'payload.md',
+      tocOnly: 'toc[] 可以先回，正文按需补',
+      hint: '单章 MD 内不要用 # / ## 作标题，用 ### 及以下；图片用 ![说明]() 占位',
+    },
   };
   const ttlMs = Math.max(120000, Number(cfg.ebookJobTtlMs) || 600000);
   const created = ctx.remote.create('ebook-parse', payload, { ttlMs, waitMs: ttlMs });
