@@ -280,6 +280,32 @@ bus.dispatch → treclient.push(POST <treClientUrl>/parse)
 - 客户端鉴权 `X-Api-Token` 与 `apiToken` 一致，`treClientToken` 留空时沿用；
 - `ebookMode:'local'` 优先于一切，解绑模式不生效。
 
+### 3.10 FnParse-Win64 当解析端（推荐，免 Python）
+
+FnParse-Win64（Kotlin/JVM 引擎 + Qt 大屏，`127.0.0.1:8790`）从 **1.1.8** 起内嵌同一套解析逻辑，
+协议与 `client/tre_client.py` 对齐，`treClientUrl` 直接指过去即可：
+
+```
+treClientUrl: 'http://<FnParse 所在机器 IP>:8790'
+```
+
+接口：
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/win/tre/health` | `{ok, version, formats:[epub,mobi,azw,azw3,prc,pdf,txt,md], output:"md"}` |
+| GET | `/api/win/tre/status?sha1=` | `{state:queued/running/done/failed, chapters, parts, chars, mdBytes, error}` |
+| POST | `/api/win/tre/parse` | body 同 3.9 的 `{sha1,name,format,size,fileUrl,serviceBase,token}`，返回 `{ok, accepted, async:true}` |
+
+要点：
+
+- 入参里 `serviceBase` 必须是 FnParse 能访问到的服务端地址（例如 `http://10.5.4.70:1123`，不能写 `127.0.0.1`）；
+- 文件下载支持 `Range` 续传，缓存落在引擎 `cacheDir` 的 `tre-<sha1><ext>`，解析完删除；
+- 整本 Markdown ≤4 MB 一次回传（`{schema,sha1,md,meta}`，`total=1`）；超过则按 2 MB 切片，part0 带 `toc[]` + `output:"md"`，重试前先 `/api/m/ebook/parts?sha1=` 跳过已收分片；
+- 同一 sha1 在跑时重复下发返回 `accepted:false`，不重复解析；
+- PDF 用 PDFBox（8 页一章，整本无文本层报 `no-text-layer`）；MOBI 自带 PalmDOC 解压，K8 报 `kf8-unsupported`；
+- 引擎侧失败会写进 `/api/win/tre/status`，但服务端只能靠 `treClientStaleMin` 判断卡死并回落本机。
+
 ---
 
 ## 4. 协议契约 `fnreader.ebook.v1`

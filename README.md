@@ -143,6 +143,10 @@ treClientFallback: true,       // 客户端不可达/卡死时回落本机解析
 
 `bus.js` 在 `treClientUrl` 非空时优先下发；客户端挂掉或超时未回传就回落本机，`treClientFallback: false` 则直接标失败。`ebookMode: 'local'` 时仍然全部本机解析，不受影响。
 
+**用 FnParse-Win64 顶替 Python 客户端**：FnParse 1.1.8 起自带同一套解析端（Kotlin，免 Python），
+`treClientUrl` 填 `http://<FnParse 机器 IP>:8790` 即可，`GET /api/win/tre/health` 可查支持格式与版本，
+详见 `docs/AI-INTEGRATION.md` §3.10。
+
 ## 接入
 
 先读 [`docs/AI-INTEGRATION.md`](docs/AI-INTEGRATION.md)。它按“服务端 → 协议 → 安卓端 → 验收”的顺序写了
