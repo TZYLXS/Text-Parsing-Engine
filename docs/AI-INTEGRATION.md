@@ -299,6 +299,9 @@ treClientUrl: 'http://<FnParse 所在机器 IP>:8790'
 
 要点：
 
+- FnParse 1.1.9 起大屏拉起引擎时用 `-listen 0.0.0.0:8790`（UI 自身请求仍走 `127.0.0.1:8790`），局域网内可直接访问；1.1.8 及更早只听 `127.0.0.1`，跨机需手动 `-listen 0.0.0.0:8790` 起引擎；
+- 安装包不带防火墙规则，跨机首次使用需放行入站 TCP 8790（本机可加 `fnparse-engine-8790`，Profile=Private）；
+- `/api/win/*` 无鉴权，0.0.0.0 只建议在可信私有网络内使用，收回本机就改回 `127.0.0.1:8790`；
 - 入参里 `serviceBase` 必须是 FnParse 能访问到的服务端地址（例如 `http://10.5.4.70:1123`，不能写 `127.0.0.1`）；
 - 文件下载支持 `Range` 续传，缓存落在引擎 `cacheDir` 的 `tre-<sha1><ext>`，解析完删除；
 - 整本 Markdown ≤4 MB 一次回传（`{schema,sha1,md,meta}`，`total=1`）；超过则按 2 MB 切片，part0 带 `toc[]` + `output:"md"`，重试前先 `/api/m/ebook/parts?sha1=` 跳过已收分片；
